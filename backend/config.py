@@ -11,6 +11,9 @@ load_dotenv(Path(__file__).resolve().parent / ".env")
 # ─── LLM ────────────────────────────────────────────────────────────────────
 GROQ_API_KEY: str | None = os.getenv("GROQ_API_KEY")
 
+# ─── Embeddings ─────────────────────────────────────────────────────────────
+GEMINI_API_KEY: str | None = os.getenv("GEMINI_API_KEY")
+
 # ─── Google OAuth ────────────────────────────────────────────────────────────
 GOOGLE_CLIENT_ID: str | None = os.getenv("GOOGLE_CLIENT_ID")
 GOOGLE_CLIENT_SECRET: str | None = os.getenv("GOOGLE_CLIENT_SECRET")

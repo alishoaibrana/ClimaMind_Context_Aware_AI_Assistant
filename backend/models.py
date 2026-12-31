@@ -4,22 +4,27 @@ models.py — SQLAlchemy ORM models for the RAG Chatbot.
 Tables:
   - users        : Google-authenticated users
   - chat_sessions: Chat sessions scoped per user (user_id FK, nullable for anonymous)
+  - chat_messages: Messages of a chat session
+  - document_chunks: Embedded text chunks of uploaded files and the knowledge base
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
     Integer,
     String,
+    Text,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database import Base
+from embeddings import EMBEDDING_DIMENSIONS
 
 
 def _utcnow() -> datetime:
@@ -126,4 +131,39 @@ class ChatMessage(Base):
 
     def __repr__(self) -> str:
         return f"<ChatMessage id={self.id!r} session_id={self.session_id!r} role={self.role!r}>"
+
+
+class DocumentChunk(Base):
+    """
+    A piece of a document with its embedding.
+    session_id and user_id are both NULL for the shared default knowledge base.
+    """
+
+    __tablename__ = "document_chunks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("chat_sessions.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    user_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    source: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)  # knowledge base only
+    embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIMENSIONS), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    def __repr__(self) -> str:
+        return f"<DocumentChunk id={self.id} session_id={self.session_id!r} source={self.source!r}>"
 

@@ -12,6 +12,7 @@ if _backend_dir not in _sys.path:
     _sys.path.insert(0, _backend_dir)
 # ─────────────────────────────────────────────────────────────────────────────
 
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
@@ -23,27 +24,29 @@ from authlib.integrations.starlette_client import OAuthError
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain_community.vectorstores import FAISS
-from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.runnables import Runnable, RunnableLambda
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import BaseModel
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
 
+import embeddings
+import vector_store
 from auth import create_access_token, get_current_user, oauth
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from config import (
     ALLOWED_ORIGINS,
     FRONTEND_URL,
+    GEMINI_API_KEY,
     GOOGLE_REDIRECT_URI,
     GROQ_API_KEY,
     SESSION_SECRET_KEY,
 )
-from database import Base, engine, get_db
+from database import Base, SessionLocal, engine, get_db
 from document_loader import SUPPORTED_EXTENSIONS, load_documents
 from models import ChatMessage, ChatSession, User
 
@@ -54,6 +57,8 @@ try:
 except ImportError:
     from langchain_classic.chains import create_history_aware_retriever, create_retrieval_chain
     from langchain_classic.chains.combine_documents import create_stuff_documents_chain
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # App + Middleware
@@ -89,26 +94,28 @@ app.add_middleware(
 
 @app.on_event("startup")
 def on_startup() -> None:
-    """Create all SQLAlchemy tables on first startup if they don't exist."""
+    """Create missing tables and index the default knowledge base."""
+    with engine.begin() as connection:
+        connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(bind=engine)
+    try:
+        with SessionLocal() as db:
+            vector_store.ensure_knowledge_base(db, DEFAULT_KB_PATH)
+    except (embeddings.EmbeddingError, OSError) as error:
+        # Not fatal: /chat tries again when a session needs the knowledge base.
+        logger.warning("Default knowledge base was not indexed: %s", error)
 
 # ---------------------------------------------------------------------------
-# In-memory stores (sessions, chat history, FAISS vector stores)
+# In-memory stores
 # ---------------------------------------------------------------------------
 
-vector_stores: dict[str, FAISS] = {}
 chat_histories: dict[str, list[HumanMessage | AIMessage]] = {}
-chat_messages: dict[str, list[dict[str, Any]]] = {}
-sessions: dict[str, dict[str, Any]] = {}
 
-embeddings: HuggingFaceEmbeddings | None = None
-llm: ChatGroq | None = None
+llm: Runnable | None = None
 
 # Default Knowledge Base
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_KB_PATH = BASE_DIR / "knowledge_base.txt"
-default_vector_store: FAISS | None = None
-default_chunks_count: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -146,73 +153,34 @@ class SessionSummary(BaseModel):
 # Helper Initializers
 # ---------------------------------------------------------------------------
 
-def get_embeddings() -> HuggingFaceEmbeddings:
-    global embeddings
-    if embeddings is None:
-        embeddings = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2",
-            model_kwargs={"device": "cpu"},
-        )
-    return embeddings
-
-
-def get_llm() -> ChatGroq:
+def get_llm() -> Runnable:
+    """Groq answers; Gemini takes over when Groq fails or its rate limit is reached."""
     global llm
     if llm is None:
         if not GROQ_API_KEY:
             raise RuntimeError("GROQ_API_KEY is not configured in environment or .env")
-        llm = ChatGroq(
+        groq = ChatGroq(
             groq_api_key=GROQ_API_KEY,
             model="openai/gpt-oss-120b",
             temperature=0.3,
+            timeout=30,
+            max_retries=0,  # switch to Gemini right away instead of waiting on Groq
         )
+        gemini = ChatGoogleGenerativeAI(
+            google_api_key=GEMINI_API_KEY,
+            model="gemini-3.5-flash-lite",
+            temperature=0.3,
+            timeout=30,
+            max_retries=2,
+        ).with_listeners(
+            on_start=lambda _run: logger.warning("Groq failed, answering with Gemini instead")
+        )
+        llm = groq.with_fallbacks([gemini])
     return llm
-
-
-def get_default_vector_store() -> tuple[FAISS, int]:
-    """Load and cache the default knowledge_base.txt into a FAISS vector store."""
-    global default_vector_store, default_chunks_count
-    if default_vector_store is None:
-        if not DEFAULT_KB_PATH.exists():
-            raise FileNotFoundError(f"Default knowledge base not found at: {DEFAULT_KB_PATH}")
-        content = DEFAULT_KB_PATH.read_text(encoding="utf-8")
-        doc = Document(page_content=content, metadata={"source": "knowledge_base.txt"})
-        splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
-        chunks = splitter.split_documents([doc])
-        default_chunks_count = len(chunks)
-        default_vector_store = FAISS.from_documents(chunks, get_embeddings())
-    return default_vector_store, default_chunks_count
 
 
 def current_iso_time() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def init_session_record(session_id: str, title: str = "New Chat", user_id: int | None = None) -> dict[str, Any]:
-    """Initialize a session record pre-configured with the default knowledge base."""
-    now = current_iso_time()
-    chunks_count = 0
-    default_filename = "knowledge_base.txt (Default)"
-    try:
-        _, chunks_count = get_default_vector_store()
-    except Exception:
-        pass
-
-    session_data = {
-        "session_id": session_id,
-        "title": title,
-        "filename": default_filename,
-        "chunks_created": chunks_count,
-        "created_at": now,
-        "updated_at": now,
-        "message_count": 0,
-        "has_custom_doc": False,
-        "user_id": user_id,   # ← scope session to its creator
-    }
-    sessions[session_id] = session_data
-    chat_histories.setdefault(session_id, [])
-    chat_messages.setdefault(session_id, [])
-    return session_data
 
 
 # ---------------------------------------------------------------------------
@@ -337,7 +305,7 @@ def list_sessions(
     current_user: Annotated[User | None, Depends(get_optional_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> list[dict[str, Any]]:
-    """Return chat sessions for the current user only from SQLite, sorted by latest activity."""
+    """Return chat sessions for the current user only, sorted by latest activity."""
     user_id = current_user.id if current_user else None
     db_sessions = (
         db.query(ChatSession)
@@ -366,22 +334,16 @@ def create_session(
     db: Annotated[Session, Depends(get_db)],
     payload: CreateSessionRequest | None = None,
 ) -> dict[str, Any]:
-    """Create a new chat session in SQLite tagged to the current user."""
+    """Create a new chat session tagged to the current user."""
     session_id = str(uuid4())
     title = (payload.title.strip() if payload and payload.title and payload.title.strip() else "New Chat")
     user_id = current_user.id if current_user else None
-
-    chunks_count = 0
-    try:
-        _, chunks_count = get_default_vector_store()
-    except Exception:
-        pass
 
     db_session = ChatSession(
         id=session_id,
         title=title,
         filename="knowledge_base.txt (Default)",
-        chunks_created=chunks_count,
+        chunks_created=vector_store.count_chunks(db, session_id=None, user_id=None),
         has_custom_doc=False,
         user_id=user_id,
         message_count=0,
@@ -410,7 +372,7 @@ def get_session_messages(
     current_user: Annotated[User | None, Depends(get_optional_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> list[dict[str, Any]]:
-    """Retrieve message history for a session from SQLite."""
+    """Retrieve message history for a session."""
     session = db.get(ChatSession, session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -441,7 +403,7 @@ def delete_session(
     current_user: Annotated[User | None, Depends(get_optional_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> dict[str, Any]:
-    """Delete a session and all its messages permanently from SQLite."""
+    """Delete a session with all its messages and document chunks permanently."""
     session = db.get(ChatSession, session_id)
     if session:
         if session.user_id != (current_user.id if current_user else None):
@@ -449,7 +411,6 @@ def delete_session(
         db.delete(session)
         db.commit()
 
-    vector_stores.pop(session_id, None)
     chat_histories.pop(session_id, None)
     return {"success": True, "message": "Session deleted successfully", "session_id": session_id}
 
@@ -467,8 +428,8 @@ async def upload_document(
 ) -> dict[str, Any]:
     """
     Ingest a user document (PDF, DOCX, TXT, XLSX, CSV), split into chunks,
-    compute embeddings, and store in FAISS scoped to session_id.
-    Persists or updates session record in SQLite.
+    compute embeddings, and store them in PostgreSQL scoped to the session and user.
+    A new file replaces the session's previous one.
     """
     filename = file.filename or "uploaded_document"
     extension = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
@@ -485,12 +446,22 @@ async def upload_document(
     except (UnicodeDecodeError, ValueError, OSError) as error:
         raise HTTPException(status_code=400, detail=f"Could not read file: {error}") from error
 
-    splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
-    chunks = splitter.split_documents(documents)
+    chunks = vector_store.split_documents(documents)
     if not chunks:
         raise HTTPException(status_code=400, detail="The uploaded file contains no readable text")
 
     user_id = current_user.id if current_user else None
+    if session_id:
+        existing_session = db.get(ChatSession, session_id)
+        if existing_session and existing_session.user_id != user_id:
+            raise HTTPException(status_code=403, detail="Access denied")
+
+    # Embed before touching the database, so a failure leaves the previous file intact.
+    try:
+        vectors = embeddings.embed_documents([chunk.page_content for chunk in chunks])
+    except embeddings.EmbeddingError as error:
+        raise HTTPException(status_code=502, detail=f"Could not index the file: {error}") from error
+
     if not session_id:
         session_id = str(uuid4())
         db_session = ChatSession(
@@ -522,9 +493,9 @@ async def upload_document(
             )
             db.add(db_session)
 
+    db.flush()  # the session row must exist before chunks can reference it
+    vector_store.replace_chunks(db, chunks, vectors, session_id=session_id, user_id=user_id)
     db.commit()
-    db.refresh(db_session)
-    vector_stores[session_id] = FAISS.from_documents(chunks, get_embeddings())
     chat_histories.setdefault(session_id, [])
 
     return {
@@ -596,8 +567,9 @@ async def chat(
     db: Annotated[Session, Depends(get_db)] = None,
 ) -> dict[str, Any]:
     """
-    RAG Chat endpoint with history-aware query reformulation and permanent SQLite persistence.
-    Falls back to the default knowledge_base.txt if no custom document is uploaded.
+    RAG Chat endpoint with history-aware query reformulation and persistent history.
+    Sessions without an uploaded file use the default knowledge_base.txt. If a session's
+    uploaded file has no stored chunks, responds 409 so the user uploads it again.
     """
     session_id = request.session_id
     user_query = request.message.strip()
@@ -607,18 +579,15 @@ async def chat(
 
     user_id = current_user.id if current_user else None
     db_session = db.get(ChatSession, session_id)
+    if db_session and db_session.user_id != user_id:
+        raise HTTPException(status_code=403, detail="Access denied")
     if not db_session:
-        chunks_count = 0
-        try:
-            _, chunks_count = get_default_vector_store()
-        except Exception:
-            pass
         title = user_query[:35] + ("..." if len(user_query) > 35 else "")
         db_session = ChatSession(
             id=session_id,
             title=title,
             filename="knowledge_base.txt (Default)",
-            chunks_created=chunks_count,
+            chunks_created=vector_store.count_chunks(db, session_id=None, user_id=None),
             has_custom_doc=False,
             user_id=user_id,
             message_count=0,
@@ -626,6 +595,26 @@ async def chat(
         db.add(db_session)
         db.commit()
         db.refresh(db_session)
+
+    if db_session.has_custom_doc:
+        owner = {"session_id": session_id, "user_id": user_id}
+        if vector_store.count_chunks(db, **owner) == 0:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"The contents of '{db_session.filename}' are no longer available. "
+                    "Please upload the file again to continue this chat."
+                ),
+            )
+    else:
+        owner = {"session_id": None, "user_id": None}
+        try:
+            vector_store.ensure_knowledge_base(db, DEFAULT_KB_PATH)
+        except (embeddings.EmbeddingError, OSError) as error:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not load default knowledge base: {error}",
+            ) from error
 
     # Reconstruct chat_history from DB if session memory was reset
     if session_id not in chat_histories or not chat_histories[session_id]:
@@ -642,20 +631,10 @@ async def chat(
             else:
                 chat_histories[session_id].append(AIMessage(content=m.content))
 
-    vector_store = vector_stores.get(session_id)
-    if vector_store is None:
-        try:
-            vector_store, default_count = get_default_vector_store()
-        except Exception as error:
-            raise HTTPException(
-                status_code=500,
-                detail=f"Could not load default knowledge base: {error}",
-            ) from error
-
     chat_history = list(chat_histories[session_id])
 
     try:
-        retriever = vector_store.as_retriever(search_kwargs={"k": 4})
+        retriever = RunnableLambda(lambda query: vector_store.search(db, query, **owner))
         contextualize_q_prompt = ChatPromptTemplate.from_messages(
             [
                 (
@@ -663,7 +642,7 @@ async def chat(
                     "Given a chat history and the latest user question, formulate a "
                     "standalone question which can be understood without the chat history. "
                     "Do NOT answer the question, just reformulate it if needed and otherwise "
-                    "return it as is.",
+                    "return it as is. Keep the language and script of the latest user question.",
                 ),
                 MessagesPlaceholder("chat_history"),
                 ("human", "{input}"),
@@ -683,7 +662,11 @@ async def chat(
                     "If the user has uploaded a custom document, your context comes from that document. "
                     "If the context does not contain sufficient information to answer the question, state that clearly rather than guessing. "
                     "Format your response cleanly with markdown (bold headers, bullet points, and well-structured paragraphs).\n\n"
-                    "Context:\n{context}",
+                    "Context:\n{context}\n\n"
+                    "Language: write the whole answer, headings included, in the language and script of "
+                    "the user's latest message, whatever the context or earlier replies use. "
+                    "If the user writes Urdu or Hindi in Latin letters (Roman Urdu, e.g. 'ye kaise hota hai'), "
+                    "answer in Roman Urdu with Latin letters only, never in Devanagari or Arabic script.",
                 ),
                 MessagesPlaceholder("chat_history"),
                 ("human", "{input}"),
@@ -692,6 +675,8 @@ async def chat(
         question_answer_chain = create_stuff_documents_chain(get_llm(), qa_prompt)
         rag_chain = create_retrieval_chain(history_aware_retriever, question_answer_chain)
         result = rag_chain.invoke({"input": user_query, "chat_history": chat_history})
+    except embeddings.EmbeddingError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
     except RuntimeError as error:
         raise HTTPException(status_code=500, detail=str(error)) from error
     except Exception as error:
@@ -706,7 +691,7 @@ async def chat(
         [HumanMessage(content=user_query), AIMessage(content=answer)]
     )
 
-    # Save to SQLite database
+    # Save to the database
     user_msg_id = str(uuid4())
     asst_msg_id = str(uuid4())
     user_msg = ChatMessage(id=user_msg_id, session_id=session_id, role="user", content=user_query, timestamp=now_dt)

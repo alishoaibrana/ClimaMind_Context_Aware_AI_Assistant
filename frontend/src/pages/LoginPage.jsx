@@ -54,7 +54,7 @@ export default function LoginPage() {
             <h1 className="text-3xl font-bold text-white tracking-tight">ClimaMind</h1>
             <p className="text-slate-400 mt-2 text-sm leading-relaxed">
               Context-Aware AI Assistant powered by<br />
-              <span className="text-emerald-400 font-medium">LangChain · FAISS · Groq</span>
+              <span className="text-emerald-400 font-medium">LangChain · pgvector · Groq</span>
             </p>
           </div>
 

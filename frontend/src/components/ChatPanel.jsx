@@ -88,6 +88,8 @@ export default function ChatPanel({
           if (e.target.files && e.target.files.length > 0) {
             onUploadFile(e.target.files[0]);
           }
+          // Otherwise choosing the same file again would not fire onChange
+          e.target.value = '';
         }}
         accept=".pdf,.docx,.txt,.xlsx,.csv"
         className="hidden"

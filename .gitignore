@@ -3,11 +3,18 @@ chatbotenv/
 venv/
 env/
 ENV/
+.venv/
 
 # Secrets & Environment variables (IMPORTANT: Keep API keys private)
 .env
+.env.*
+!.env.example
 backend/.env
+backend/.env.*
+!backend/.env.example
 frontend/.env
+frontend/.env.*
+!frontend/.env.example
 *.env
 *.env.local
 
@@ -27,6 +34,13 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+.cache/
+*.log
 dist/
 build/
 
