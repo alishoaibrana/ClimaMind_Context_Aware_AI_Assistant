@@ -10,9 +10,13 @@ sys.path.insert(0, str(backend_dir))
 from fastapi.testclient import TestClient
 from main import app
 
-client = TestClient(app)
-
 def test_endpoints():
+    """Live check: calls the real Gemini and Groq APIs."""
+    with TestClient(app) as client:  # runs startup, which creates the tables
+        run_checks(client)
+
+
+def run_checks(client):
     print("1. Testing /health...")
     health_resp = client.get("/health")
     assert health_resp.status_code == 200, f"Health check failed: {health_resp.text}"

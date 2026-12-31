@@ -1,18 +1,18 @@
 # 🌍 ClimaMind — RAG AI Chatbot with Voice & Document Search
 
-A full-stack, context-aware Retrieval-Augmented Generation (RAG) AI assistant built with **FastAPI**, **LangChain**, **Groq LLMs**, **FAISS**, and **React (Vite + Tailwind CSS)**.
+A full-stack, context-aware Retrieval-Augmented Generation (RAG) AI assistant built with **FastAPI**, **LangChain**, **Groq LLMs** (with **Gemini** as backup), **Gemini embeddings**, **PostgreSQL + pgvector**, and **React (Vite + Tailwind CSS)**.
 
-Features real-time document search, Google OAuth 2.0 multi-user authentication, voice-to-text input with **Whisper Large v3 Turbo**, and persistent chat history storage using SQLite locally and PostgreSQL in production.
+Features real-time document search, Google OAuth 2.0 multi-user authentication, voice-to-text input with **Whisper Large v3 Turbo**, and persistent chat history and document storage in PostgreSQL.
 
 ---
 
 ## ✨ Features
 
-- 🧠 **Context-Aware RAG Pipeline**: Powered by LangChain, Groq LLM, and FAISS vector embeddings with history-aware query reformulation.
+- 🧠 **Context-Aware RAG Pipeline**: Powered by LangChain, Groq LLM, and `gemini-embedding-001` vectors in pgvector, with history-aware query reformulation.
 - 📄 **Multi-Format Document Ingestion**: Upload PDF, DOCX, TXT, XLSX, and CSV documents to index and chat with custom files dynamically.
 - 🎙️ **Voice Speech-to-Text**: Real-time microphone audio recording with instant transcription powered by **Groq Whisper Large v3 Turbo**.
 - 🔐 **Google OAuth 2.0 Authentication**: Secure sign-in with JWT token exchange and user-isolated data.
-- 💾 **Persistent Storage**: Chat sessions, message history, and user metadata are stored locally in SQLite and can be backed by PostgreSQL in production.
+- 💾 **Persistent Storage**: Chat sessions, message history, user metadata, and document embeddings are stored in PostgreSQL, so uploaded files survive server restarts.
 - 🎨 **Modern Sleek UI**: Built with React, Tailwind CSS, Lucide icons, glassmorphism, and responsive design.
 
 ---
@@ -24,8 +24,10 @@ RAG-Chatbot-LangChain/
 ├── backend/
 │   ├── main.py               # FastAPI application & API endpoints
 │   ├── auth.py               # Google OAuth & JWT authentication
-│   ├── models.py             # SQLAlchemy models (User, ChatSession, ChatMessage)
-│   ├── database.py           # SQLite (local) / PostgreSQL (production) database engine & session factory
+│   ├── models.py             # SQLAlchemy models (User, ChatSession, ChatMessage, DocumentChunk)
+│   ├── database.py           # PostgreSQL database engine & session factory
+│   ├── embeddings.py         # Gemini embeddings client
+│   ├── vector_store.py       # pgvector storage & similarity search
 │   ├── document_loader.py    # Multi-format document parser & splitter
 │   ├── config.py             # App configuration & environment loader
 │   ├── .env.example          # Environment variables template
@@ -102,7 +104,7 @@ pip install -r backend/requirements.txt
 
 # Configure environment variables
 cp backend/.env.example backend/.env
-# Open backend/.env and add your GROQ_API_KEY and Google OAuth credentials
+# Open backend/.env and add GROQ_API_KEY, GEMINI_API_KEY, DATABASE_URL and Google OAuth credentials
 
 # Start backend server
 uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
@@ -124,6 +126,15 @@ npm run dev
 ### 3. Open Application
 Open [http://localhost:5173](http://localhost:5173) in your browser.
 
+### 4. Run the Tests
+The tests empty their database, so point them to a throwaway PostgreSQL database with pgvector (for example a separate Neon branch), never to your real one.
+
+```bash
+pip install pytest
+# PowerShell: $env:TEST_DATABASE_URL = "postgresql+psycopg2://..."
+TEST_DATABASE_URL=postgresql+psycopg2://... pytest backend/tests
+```
+
 ---
 
 ## 🔑 Environment Configuration (`backend/.env`)
@@ -131,13 +142,14 @@ Open [http://localhost:5173](http://localhost:5173) in your browser.
 | Variable | Description |
 | :--- | :--- |
 | `GROQ_API_KEY` | Your Groq API key (for LLM and Whisper STT) |
+| `GEMINI_API_KEY` | Your Gemini API key (for document embeddings, and for answers when Groq fails or hits its limit), from [Google AI Studio](https://aistudio.google.com/apikey) |
 | `GOOGLE_CLIENT_ID` | Google Cloud Console OAuth Client ID |
 | `GOOGLE_CLIENT_SECRET`| Google Cloud Console OAuth Client Secret |
 | `GOOGLE_REDIRECT_URI` | Production callback URL such as `https://your-render-backend.onrender.com/auth/google/callback` |
 | `JWT_SECRET` | Secret key for signing user JWT tokens |
 | `SESSION_SECRET_KEY` | Secret key for Starlette session middleware |
 | `FRONTEND_URL` | Production frontend URL such as `https://your-app.vercel.app` |
-| `DATABASE_URL` | Neon Postgres connection URL (`postgresql+psycopg2://...?sslmode=require`) |
+| `DATABASE_URL` | Required. Neon Postgres connection URL (`postgresql+psycopg2://...?sslmode=require`). Tables and the `vector` extension are created on startup |
 | `ALLOWED_ORIGINS` | Comma-separated production origins such as `https://your-app.vercel.app` |
 
 ---
