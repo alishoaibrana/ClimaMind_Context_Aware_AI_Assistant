@@ -2,7 +2,7 @@
 
 A full-stack, context-aware Retrieval-Augmented Generation (RAG) AI assistant built with **FastAPI**, **LangChain**, **Groq LLMs**, **FAISS**, and **React (Vite + Tailwind CSS)**.
 
-Features real-time document search, Google OAuth 2.0 multi-user authentication, voice-to-text input with **Whisper Large v3 Turbo**, and permanent SQLite chat history persistence.
+Features real-time document search, Google OAuth 2.0 multi-user authentication, voice-to-text input with **Whisper Large v3 Turbo**, and persistent chat history storage using SQLite locally and PostgreSQL in production.
 
 ---
 
@@ -12,7 +12,7 @@ Features real-time document search, Google OAuth 2.0 multi-user authentication, 
 - 📄 **Multi-Format Document Ingestion**: Upload PDF, DOCX, TXT, XLSX, and CSV documents to index and chat with custom files dynamically.
 - 🎙️ **Voice Speech-to-Text**: Real-time microphone audio recording with instant transcription powered by **Groq Whisper Large v3 Turbo**.
 - 🔐 **Google OAuth 2.0 Authentication**: Secure sign-in with JWT token exchange and user-isolated data.
-- 💾 **Permanent SQLite Storage**: Chat sessions, message history, and user metadata are saved permanently in local SQLite (`rag_chatbot.db`).
+- 💾 **Persistent Storage**: Chat sessions, message history, and user metadata are stored locally in SQLite and can be backed by PostgreSQL in production.
 - 🎨 **Modern Sleek UI**: Built with React, Tailwind CSS, Lucide icons, glassmorphism, and responsive design.
 
 ---
@@ -25,7 +25,7 @@ RAG-Chatbot-LangChain/
 │   ├── main.py               # FastAPI application & API endpoints
 │   ├── auth.py               # Google OAuth & JWT authentication
 │   ├── models.py             # SQLAlchemy models (User, ChatSession, ChatMessage)
-│   ├── database.py           # SQLite database engine & session factory
+│   ├── database.py           # SQLite (local) / PostgreSQL (production) database engine & session factory
 │   ├── document_loader.py    # Multi-format document parser & splitter
 │   ├── config.py             # App configuration & environment loader
 │   ├── .env.example          # Environment variables template
@@ -45,7 +45,50 @@ RAG-Chatbot-LangChain/
 
 ## 🚀 Quick Start
 
-### 1. Backend Setup
+### Deployment (Render + Vercel)
+
+#### Backend on Render
+Use the project root as the Render Root Directory (leave it blank if the repo root is the service root).
+
+```bash
+# Build Command
+pip install -r backend/requirements.txt
+
+# Start Command
+uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+```
+
+Why this is correct:
+- `backend/main.py` already bootstraps the backend directory into `sys.path`, so `from config import ...` works reliably.
+- The app is started from the repo root with `backend.main:app`, which matches the existing code and allows Render to run it correctly.
+
+#### Frontend on Vercel
+Use the `frontend` folder as the Vercel project root.
+
+```bash
+# Build Command
+npm install && npm run build
+
+# Output Directory
+dist
+```
+
+Add this environment variable in Vercel:
+
+```bash
+VITE_API_URL=https://your-render-backend-url.onrender.com
+```
+
+#### Neon Postgres
+Set your backend env var as:
+
+```bash
+DATABASE_URL=postgresql+psycopg2://<user>:<password>@<host>/<db>?sslmode=require
+```
+
+Do not create a separate PostgreSQL database on Render for this project; use Neon Postgres and point `DATABASE_URL` to that connection string.
+
+### 1. Backend Setup (Local Development)
 
 ```bash
 # Navigate to project root
@@ -65,7 +108,7 @@ cp backend/.env.example backend/.env
 uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-### 2. Frontend Setup
+### 2. Frontend Setup (Local Development)
 
 ```bash
 # In a second terminal:
@@ -90,10 +133,12 @@ Open [http://localhost:5173](http://localhost:5173) in your browser.
 | `GROQ_API_KEY` | Your Groq API key (for LLM and Whisper STT) |
 | `GOOGLE_CLIENT_ID` | Google Cloud Console OAuth Client ID |
 | `GOOGLE_CLIENT_SECRET`| Google Cloud Console OAuth Client Secret |
-| `GOOGLE_REDIRECT_URI` | `http://localhost:8000/auth/google/callback` |
+| `GOOGLE_REDIRECT_URI` | Production callback URL such as `https://your-render-backend.onrender.com/auth/google/callback` |
 | `JWT_SECRET` | Secret key for signing user JWT tokens |
 | `SESSION_SECRET_KEY` | Secret key for Starlette session middleware |
-| `FRONTEND_URL` | `http://localhost:5173` |
+| `FRONTEND_URL` | Production frontend URL such as `https://your-app.vercel.app` |
+| `DATABASE_URL` | Neon Postgres connection URL (`postgresql+psycopg2://...?sslmode=require`) |
+| `ALLOWED_ORIGINS` | Comma-separated production origins such as `https://your-app.vercel.app` |
 
 ---
 
